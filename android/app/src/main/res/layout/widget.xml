@@ -1,0 +1,11 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/widget_background" android:orientation="vertical" android:padding="14dp">
+    <TextView android:id="@+id/header" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="AGENT WATCH" android:textColor="#77E2BC" android:textSize="14sp" android:textStyle="bold" android:paddingBottom="4dp"/>
+    <TextView android:id="@+id/connection" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Open to connect" android:textColor="#B5C6CF" android:textSize="12sp" android:paddingBottom="8dp"/>
+    <ListView android:id="@+id/sessions" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:divider="#34444C" android:dividerHeight="1dp"/>
+    <TextView android:id="@+id/empty" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#D5E2E8" android:textSize="13sp" android:text="No sessions found"/>
+</LinearLayout>
