@@ -7,7 +7,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from http.server import ThreadingHTTPServer
-from host.monitor import Watcher, make_handler, token_at, default_codex_home, open_read
+from host.monitor import Watcher, make_handler, token_at, default_codex_home, open_read, TAIL, MAX_LINE
 
 class MonitorTest(unittest.TestCase):
     def setUp(self):
@@ -33,6 +33,41 @@ class MonitorTest(unittest.TestCase):
         self.append("event_msg", {"type":"task_complete","last_agent_message":"Done"})
         self.assertEqual(self.row()["status"], "completed")
         self.assertEqual(self.row()["message"], "Done")
+    def fill_history(self, count=16):
+        for _ in range(count):
+            self.append("event_msg", {"type":"exec_command_end", "output":"x"*(TAIL//4)})
+    def test_cold_attach_long_running_turn(self):
+        self.append("event_msg", {"type":"task_started"})
+        self.fill_history()
+        self.append("event_msg", {"type":"agent_message","message":"Still working","phase":"commentary"})
+        self.assertGreater(self.path.stat().st_size, TAIL)
+        self.assertEqual((self.row()["status"], self.row()["message"]),("working","Still working"))
+        self.append("event_msg", {"type":"task_complete","last_agent_message":"Done"})
+        self.assertEqual(self.row()["status"],"completed")
+    def test_cold_attach_latest_marker_wins(self):
+        self.append("event_msg", {"type":"task_started"})
+        self.fill_history()
+        self.append("event_msg", {"type":"turn_completed"})
+        self.fill_history()
+        self.append("event_msg", {"type":"agent_message","message":"Latest text"})
+        self.assertEqual(self.row()["status"],"completed")
+    def test_cold_attach_oversized_record(self):
+        self.append("event_msg", {"type":"turn_started"})
+        self.append("event_msg", {"type":"exec_command_end","output":"x"*(MAX_LINE*2)})
+        self.append("event_msg", {"type":"agent_message","message":"Working after large output"})
+        self.assertEqual((self.row()["status"],self.row()["message"]),("working","Working after large output"))
+    def test_cold_attach_no_marker_remains_unknown(self):
+        self.fill_history()
+        self.append("event_msg", {"type":"agent_message","message":"No explicit lifecycle"})
+        self.assertEqual(self.row()["status"],"unknown")
+    def test_cold_attach_resumed_turn_and_stale(self):
+        self.append("event_msg", {"type":"task_complete"})
+        self.fill_history()
+        self.append("event_msg", {"type":"turn_started"})
+        self.fill_history()
+        self.assertEqual(self.row()["status"],"working")
+        self.w.stale = -1
+        self.assertEqual(self.row()["status"],"stale")
     def test_only_assistant_text(self):
         self.append("response_item", {"type":"message","role":"user","content":[{"type":"input_text","text":"SECRET"}]})
         self.append("response_item", {"type":"reasoning","summary":["SECRET"]})
@@ -111,12 +146,58 @@ class MonitorTest(unittest.TestCase):
         self.assertTrue(delta["delta"])
         self.assertEqual(delta["upsert"][0]["message"],"A public progress update")
         self.assertEqual(self.w.response("different-epoch:0",True)["sessions"][0]["message"],"A public progress update")
-    def test_no_update_for_private_tools(self):
+    def test_generic_activity_never_exposes_private_tools(self):
         self.append("event_msg",{"type":"task_started"})
         self.w.scan(); rev=self.w.snapshot["revision"]
-        self.append("event_msg",{"type":"exec_command_end","output":"not for display"})
-        self.w.scan()
-        self.assertEqual(self.w.snapshot["revision"],rev)
+        self.append("event_msg",{"type":"exec_command_end","output":"not for display","command":["SECRET"]})
+        row=self.row()
+        self.assertNotEqual(self.w.snapshot["revision"],rev)
+        self.assertEqual(row["activity"],"Command finished")
+        self.assertEqual(row["commands"],1)
+        self.assertNotIn("SECRET",json.dumps(row))
+        self.assertNotIn("not for display",json.dumps(self.w.history("demo")))
+    def test_history_pages_and_privacy(self):
+        self.append("event_msg",{"type":"task_started"})
+        for i in range(65):
+            self.append("event_msg",{"type":"agent_message","message":f"Update {i}"})
+        self.append("response_item",{"type":"function_call","name":"exec_command","arguments":"SECRET"})
+        self.append("response_item",{"type":"function_call_output","output":"SECRET"})
+        self.append("response_item",{"type":"reasoning","summary":["SECRET"]})
+        self.append("response_item",{"type":"message","role":"user","content":[{"type":"input_text","text":"SECRET"}]})
+        self.row()
+        page=self.w.history("demo")
+        self.assertEqual(len(page["entries"]),36)
+        self.assertEqual(page["entries"][0]["text"],"Tool returned")
+        second=self.w.history("demo",page["next_before"])
+        self.assertTrue(any(e["text"]=="Update 0" for e in second["entries"]))
+        self.assertIsNone(second["next_before"])
+        self.assertEqual(len({e["id"] for e in page["entries"]+second["entries"]}),68)
+        self.assertNotIn("SECRET",json.dumps(page)+json.dumps(second))
+        self.w.preview=False
+        self.assertEqual(self.w.history("demo")["entries"],[])
+    def test_history_read_only_authentication(self):
+        self.append("event_msg",{"type":"agent_message","message":"A public update"})
+        self.row()
+        token=token_at(self.home/"token")
+        server=ThreadingHTTPServer(("127.0.0.1",0),make_handler(self.w,token))
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            url=f"http://127.0.0.1:{server.server_port}/v1/history?id=demo"
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(url)
+            self.assertEqual(e.exception.code,401)
+            req=urllib.request.Request(url,headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(req) as r:
+                self.assertEqual(json.load(r)["entries"][0]["text"],"A public update")
+        finally:
+            server.shutdown();server.server_close()
+    def test_cold_history_crosses_block_boundary(self):
+        self.append("event_msg",{"type":"agent_message","message":"Earlier update"})
+        self.append("event_msg",{"type":"exec_command_end","output":"x"*(TAIL+100)})
+        self.append("event_msg",{"type":"agent_message","message":"Later update"})
+        self.row()
+        self.assertEqual([e["text"] for e in self.w.history("demo")["entries"]],
+                         ["Later update","Command finished","Earlier update"])
     def test_long_poll_wakes_on_change(self):
         self.w.scan()
         old=self.w.snapshot["revision"]
