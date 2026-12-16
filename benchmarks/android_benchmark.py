@@ -33,6 +33,15 @@ def await_update(msg=None, timeout=12):
                 return time.monotonic()-begin
         time.sleep(.2)
     raise RuntimeError(f"Did not observe synthetic update: {msg}")
+def await_history(text, timeout=15):
+    begin=time.monotonic()
+    while time.monotonic()-begin<timeout:
+        p=prefs()
+        history=json.loads(p.get("history","[]"))
+        if any(e.get("text")==text for e in history):
+            return history
+        time.sleep(.2)
+    raise RuntimeError("Did not observe synthetic history event")
 def mem_pss():
     out=adb("shell","dumpsys","meminfo",PACKAGE)
     match=re.search(r"TOTAL PSS:\s*([\d,]+)",out)
@@ -105,15 +114,23 @@ def main():
             adb("shell","am","start","-W","-n",f"{PACKAGE}/io.github.codexlivemonitor.BenchmarkActivity",
                 "--es","endpoint",f"https://127.0.0.1:{PORT}","--es","token",TOKEN)
             await_update(timeout=25)
+            await_history("Turn started",timeout=25)
+            selected=prefs().get("selected","fixture-0")
+            selected_path=paths[int(selected.rsplit("-",1)[-1])]
+            emit(selected_path,{"type":"exec_command_begin","command":["PRIVATE-SYNTHETIC"]})
+            await_history("Running command")
+            emit(selected_path,{"type":"exec_command_end","output":"PRIVATE-SYNTHETIC"})
+            history=await_history("Command finished")
+            assert "PRIVATE-SYNTHETIC" not in json.dumps(history)
             adb("shell","input","keyevent","KEYCODE_HOME")
             time.sleep(3)
-            idle=trial(paths[0],False)
-            busy=trial(paths[0],True)
+            idle=trial(selected_path,False)
+            busy=trial(selected_path,True)
             notice=adb("shell","dumpsys","notification","--noredact")
             if PACKAGE not in notice: raise RuntimeError("No monitor notification")
             result={"android_sdk":adb("shell","getprop","ro.build.version.sdk"),
                     "emulator":serial,"sessions":10,"app_foreground_ui":False,
-                    "normal_apk_install_and_launch":True,"notification_observed":True,"results":[idle,busy],
+                    "normal_apk_install_and_launch":True,"notification_observed":True,"history_and_activity_verified":True,"results":[idle,busy],
                     "notes":"AOSP emulator app process PSS; not OPPO hardware or launcher PSS. Promotion decision is OEM dependent."}
             (ROOT/"benchmarks/android-result.json").write_text(json.dumps(result,indent=2))
             print(json.dumps(result,indent=2))
