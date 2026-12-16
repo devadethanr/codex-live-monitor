@@ -7,7 +7,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from http.server import ThreadingHTTPServer
-from host.monitor import Watcher, make_handler, token_at
+from host.monitor import Watcher, make_handler, token_at, default_codex_home, open_read
 
 class MonitorTest(unittest.TestCase):
     def setUp(self):
@@ -60,6 +60,85 @@ class MonitorTest(unittest.TestCase):
         self.w.stale = -1
         self.w.scan()
         self.assertTrue(all(r["status"]=="stale" for r in self.w.snapshot["sessions"]))
+    def test_windows_default_home(self):
+        profile = str(self.home/"example-windows-user")
+        self.assertEqual(default_codex_home({"USERPROFILE":profile},"nt"),Path(profile)/".codex")
+        self.assertEqual(default_codex_home({"USERPROFILE":profile,"CODEX_HOME":str(self.home)},"nt"),self.home)
+    def test_windows_rollout_while_appending(self):
+        with open_read(self.path) as reader:
+            self.append("event_msg", {"type":"task_started"})
+            self.assertIn(b"task_started", reader.read())
+        self.assertEqual(self.row()["fallback"] if "fallback" in self.row() else self.row()["title"], "demo")
+    def test_native_desktop_rollout_fixture(self):
+        desktop=self.path.with_name("rollout-desktop.jsonl")
+        desktop.write_text(json.dumps({"type":"session_meta","payload":{"id":"desktop-thread","cwd":r"C:\Users\Fixture\project","source":"desktop"}})+"\n"+
+                           json.dumps({"type":"event_msg","payload":{"type":"task_started"}})+"\n"+
+                           json.dumps({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary",
+                               "content":[{"type":"output_text","text":"Desktop fixture working"}]}})+"\n",encoding="utf-8")
+        (self.home/"session_index.jsonl").write_text('{"id":"desktop-thread","thread_name":"Desktop session"}\n',encoding="utf-8")
+        self.w.scan()
+        row=next(r for r in self.w.snapshot["sessions"] if r["id"]=="desktop-thread")
+        self.assertEqual((row["title"],row["status"],row["message"]),("Desktop session","working","Desktop fixture working"))
+    def test_read_share_delete_and_replace(self):
+        old=self.path.with_suffix(".old")
+        with open_read(self.path) as f:
+            self.path.rename(old)
+            self.path.write_text('{"type":"session_meta","payload":{"id":"replaced"}}\n')
+            self.assertIn(b"demo",f.read())
+        self.w.scan()
+        self.assertEqual(self.w.snapshot["sessions"][0]["id"],"replaced")
+    def test_delta_remove_and_expired_revision(self):
+        self.w.scan()
+        rev=self.w.snapshot["revision"]
+        self.path.unlink()
+        self.w.last_discovery=0
+        self.w.scan()
+        self.assertEqual(self.w.response(rev,True)["remove"],["demo"])
+        for i in range(20):
+            self.w.publish([{"id":"other","status":"working","message":str(i)}],"")
+        self.assertIn("sessions",self.w.response(rev,True))
+    def test_delta_and_heartbeat(self):
+        self.append("event_msg",{"type":"task_started"})
+        self.w.scan()
+        revision=self.w.snapshot["revision"]
+        self.w.scan()
+        self.assertEqual(self.w.snapshot["revision"],revision)
+        self.assertTrue(self.w.response(revision,True)["unchanged"])
+        self.assertNotIn("sessions",self.w.response(revision,True))
+        self.append("event_msg",{"type":"agent_message","message":"A public progress update"})
+        self.w.scan()
+        delta=self.w.response(revision,True)
+        self.assertTrue(delta["delta"])
+        self.assertEqual(delta["upsert"][0]["message"],"A public progress update")
+        self.assertEqual(self.w.response("different-epoch:0",True)["sessions"][0]["message"],"A public progress update")
+    def test_no_update_for_private_tools(self):
+        self.append("event_msg",{"type":"task_started"})
+        self.w.scan(); rev=self.w.snapshot["revision"]
+        self.append("event_msg",{"type":"exec_command_end","output":"not for display"})
+        self.w.scan()
+        self.assertEqual(self.w.snapshot["revision"],rev)
+    def test_long_poll_wakes_on_change(self):
+        self.w.scan()
+        old=self.w.snapshot["revision"]
+        token=token_at(self.home/"token")
+        server=ThreadingHTTPServer(("127.0.0.1",0),make_handler(self.w,token))
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        result=[]
+        def poll():
+            req=urllib.request.Request(f"http://127.0.0.1:{server.server_port}/v1/sessions?since={old}&wait=5&delta=1",
+                                       headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(req,timeout=6) as r: result.append(json.load(r))
+        t=threading.Thread(target=poll); t.start()
+        try:
+            time.sleep(.15)
+            self.append("event_msg",{"type":"task_started"})
+            self.w.scan()
+            t.join(2)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(result[0]["delta"])
+            self.assertEqual(result[0]["upsert"][0]["status"],"working")
+        finally:
+            server.shutdown();server.server_close();t.join(6)
     def test_api_get_only(self):
         self.w.scan()
         token = token_at(self.home/"token")

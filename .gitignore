@@ -9,3 +9,7 @@ local.properties
 token
 .env
 *.jsonl
+benchmarks/.generated/
+benchmarks/*-result.json
+android/app/src/benchmark/res/raw/benchmark_ca.pem
+android/app/src/benchmark/res/raw/benchmark_ca.srl
