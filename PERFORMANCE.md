@@ -38,7 +38,17 @@ OpenAI's [Windows desktop documentation](https://learn.chatgpt.com/docs/app/wind
 
 ### Android
 
-The local Linux workspace does not have Android SDK, ADB, KVM or an attached phone, so there is **no measured Android CPU/RAM result yet**. An Android emulator workflow is provided in .github/workflows/performance.yml, using a separate benchmark-only APK and ephemeral TLS CA. It starts the monitor with ten synthetic sessions, presses Home, measures Android process CPU ticks/PSS (or dumpsys CPU sample if process ticks unavailable), confirms new assistant previews arrive, and checks the monitor posts a notification. It does not benchmark the launcher's process or OPPO firmware. Never install the benchmark APK on a personal phone.
+The local Linux workspace does not have Android SDK, ADB, KVM or an attached phone. The GitHub Actions Android 16 emulator run passed: the normal APK installed/launched and was independently verified with apksigner, while the benchmark APK (same monitor implementation, isolated synthetic TLS endpoint) delivered all ten generated updates with UI closed and posted an ongoing notification. An Android emulator workflow is provided in .github/workflows/performance.yml, using a separate benchmark-only APK and ephemeral TLS CA. It starts the monitor with ten synthetic sessions, presses Home, measures Android process CPU ticks/PSS (or dumpsys CPU sample if process ticks unavailable), confirms new assistant previews arrive, and checks the monitor posts a notification. It does not benchmark the launcher's process or OPPO firmware.
+
+| Android 16 AOSP emulator (10 synthetic sessions) | Idle | Active |
+|---|---:|---:|
+| CPU (% of one core, process ticks) | 1.015 | 0.893 |
+| Peak process PSS (MiB) | 31.49 | 25.96 |
+| Duration (seconds) | 31.53 | 30.24 |
+| Verified generated messages | — | 10/10 |
+| Median delivery latency (seconds) | — | 0.962 |
+
+[Successful Android/Windows/Linux benchmark run](https://github.com/devadethanr/codex-live-monitor/actions/runs/49715517477), tested code commit 0c9cf7e7d16c7282b780d8e48d187c03cc79cae5. Real OPPO battery use, launcher/widget overhead and status-chip promotion still need physical-device validation. Never install the benchmark APK on a personal phone.
 
 To run on an isolated cloud emulator:
 
