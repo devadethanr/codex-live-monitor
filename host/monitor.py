@@ -9,6 +9,7 @@ import stat
 import threading
 import time
 from collections import deque
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -22,6 +23,8 @@ TAIL = 512 * 1024
 MAX_WAIT = 25
 DISCOVERY_INTERVAL = 5
 COLD_SCAN_INTERVAL = 15
+HISTORY_LIMIT = 36
+HISTORY_BYTES = 8 * 1024 * 1024
 
 def default_codex_home(environ=None, platform=None, fallback=None):
     """Native desktop Windows and CLI share %USERPROFILE%/.codex.
@@ -79,11 +82,142 @@ def parse(line):
     except (ValueError, UnicodeError):
         return {}
 
+def lifecycle_status(row):
+    """Return only explicit lifecycle states, not guesses from text or file activity."""
+    payload = row.get("payload")
+    if row.get("type") != "event_msg" or not isinstance(payload, dict):
+        return None
+    kind = payload.get("type")
+    if not isinstance(kind, str):
+        return None
+    if kind in START:
+        return "working"
+    if kind in END:
+        return {"failed": "failed", "interrupted": "interrupted"}.get(payload.get("status"), "completed")
+    if kind in STOP:
+        return "interrupted"
+    if kind in FAIL:
+        return "failed"
+    return None
+
+def reverse_records(f, end, budget=None):
+    """Yield complete records (byte start, JSON), newest first, with bounded memory."""
+    if end <= 0:
+        return
+    f.seek(end - 1)
+    suffix = b"" if f.read(1) == b"\n" else None
+    floor = max(0, end - budget) if budget is not None else 0
+    while end > floor:
+        start = max(floor, end - TAIL)
+        f.seek(start)
+        chunk = f.read(end - start)
+        parts = chunk.split(b"\n")
+        if len(parts) == 1:
+            suffix = (parts[0] + suffix if suffix is not None and
+                      len(parts[0]) + len(suffix) < MAX_LINE else None)
+        else:
+            pos = end - len(parts[-1])
+            if suffix is not None and parts[-1] + suffix and len(parts[-1]) + len(suffix) < MAX_LINE:
+                yield pos, parse(parts[-1] + suffix)
+            for line in reversed(parts[1:-1]):
+                pos -= len(line) + 1
+                if len(line) < MAX_LINE:
+                    yield pos, parse(line)
+            suffix = parts[0]
+        end = start
+    if floor == 0 and suffix:
+        yield 0, parse(suffix)
+
+def previous_lifecycle(f, end):
+    for _, row in reverse_records(f, end):
+        status = lifecycle_status(row)
+        if status is not None:
+            return status, event_time(row) if status == "working" else 0
+    return "unknown", 0
+
+def event_time(row):
+    try:
+        return int(datetime.fromisoformat(str(row.get("timestamp", "")).replace("Z", "+00:00")).timestamp())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+
+# These are deliberately generic labels: never transmit command strings, arguments,
+# tool output, private reasoning or user prompts.
+TOOLS = {
+    "exec_command_begin": ("Running command", "tool", 0),
+    "exec_command_end": ("Command finished", "tool", 1),
+    "patch_apply_begin": ("Applying edits", "tool", 0),
+    "patch_apply_end": ("Edits finished", "tool", 0),
+    "web_search_begin": ("Searching online", "tool", 0),
+    "web_search_end": ("Search finished", "tool", 0),
+    "mcp_tool_call_begin": ("Using a connected tool", "tool", 0),
+    "mcp_tool_call_end": ("Tool finished", "tool", 0),
+    "image_generation_begin": ("Generating image", "tool", 0),
+    "image_generation_end": ("Image generation finished", "tool", 0),
+}
+FUNCTIONS = {
+    "exec_command": "Running command", "shell": "Running command",
+    "shell_command": "Running command", "write_stdin": "Checking command",
+    "apply_patch": "Applying edits", "web_search": "Searching online",
+    "view_image": "Inspecting image", "spawn_agent": "Delegating work",
+    "wait_agent": "Waiting for agent", "update_plan": "Updating plan",
+}
+
+def public_event(row):
+    p = row.get("payload")
+    if not isinstance(p, dict):
+        return None
+    kind = p.get("type")
+    t = row.get("type")
+    stamp = event_time(row)
+    def item(typ, text, activity="", commands=0):
+        return {"kind": typ, "text": text, "at": stamp, "activity": activity, "commands": commands}
+    life = lifecycle_status(row)
+    if life:
+        return item("status", {"working":"Turn started", "completed":"Turn completed",
+                    "interrupted":"Turn interrupted", "failed":"Turn failed"}[life])
+    if t == "event_msg" and kind == "agent_message" and p.get("phase") in (None,"commentary","final"):
+        msg = clean(p.get("message"), 2400)
+        if msg:
+            return item("message", msg, "Writing update")
+    if t == "response_item" and kind == "message" and p.get("role") == "assistant" and p.get("phase") in (None,"commentary","final"):
+        parts = p.get("content", [])
+        if isinstance(parts,list):
+            msg = clean(" ".join(x["text"] for x in parts if isinstance(x,dict)
+                                 and x.get("type")=="output_text" and isinstance(x.get("text"),str)),2400)
+            if msg:
+                return item("message",msg,"Writing update")
+    if t == "event_msg" and isinstance(kind,str) and kind in TOOLS:
+        text, typ, commands = TOOLS[kind]
+        return item(typ,text,text,commands)
+    if t == "response_item" and kind in ("function_call","custom_tool_call"):
+        name = p.get("name")
+        label = FUNCTIONS.get(name, "Using a tool") if isinstance(name,str) else "Using a tool"
+        return item("tool",label,label)
+    if t == "response_item" and kind in ("function_call_output","custom_tool_call_output"):
+        return item("tool","Tool returned","Processing result")
+    return None
+
 def apply(state, row):
     payload = row.get("payload")
     if not isinstance(payload, dict):
         return
     kind = payload.get("type")
+    entry = public_event(row)
+    if entry is not None:
+        life = lifecycle_status(row)
+        if life == "working":
+            state.update(turn_started_at=entry["at"], commands=0, activity="Working")
+        elif life:
+            state["activity"] = entry["text"]
+        elif entry["activity"]:
+            state["activity"] = entry["activity"]
+        state["commands"] = state.get("commands",0) + entry["commands"]
+        # Dedupe duplicated public messages emitted by both event formats.
+        key = (entry["kind"],entry["text"])
+        if key != state.get("last_event") or entry["kind"] != "message":
+            state["history_version"] = state.get("history_version",0) + 1
+            state["last_event"] = key
     if row.get("type") == "session_meta":
         state["id"] = clean(payload.get("id"), 100) or state["id"]
         # Never emit a full filesystem path.
@@ -91,18 +225,13 @@ def apply(state, row):
         if isinstance(cwd, str):
             state["fallback"] = clean(cwd.replace("\\", "/").rstrip("/").split("/")[-1], 100)
     if row.get("type") == "event_msg":
-        if kind in START:
-            state["status"] = "working"
-            state["message"] = ""
-        elif kind in END:
-            last_status = payload.get("status")
-            state["status"] = {"failed":"failed", "interrupted":"interrupted"}.get(last_status, "completed")
-            if payload.get("last_agent_message"):
+        status = lifecycle_status(row)
+        if status is not None:
+            state["status"] = status
+            if kind in START:
+                state["message"] = ""
+            elif kind in END and payload.get("last_agent_message"):
                 state["message"] = clean(payload["last_agent_message"])
-        elif kind in STOP:
-            state["status"] = "interrupted"
-        elif kind in FAIL:
-            state["status"] = "failed"
         elif kind == "agent_message":
             phase = payload.get("phase")
             if phase in (None, "commentary", "final"):
@@ -134,6 +263,7 @@ class Watcher:
         self.last_discovery = 0
         self.index_stamp = None
         self.titles = {}
+        self.history_sources = {}
 
     def read_titles(self):
         path = self.home / "session_index.jsonl"
@@ -165,17 +295,20 @@ class Watcher:
                                 "message": "", "offset": 0})
         reset = not current or info.st_size < state["offset"] or info.st_ino != state.get("inode")
         with open_read(path) as f:
+            history_end = 0
             if reset:
-                state.update(status="unknown", message="", offset=0, displayed_at=0)
+                state.update(status="unknown", message="", offset=0, displayed_at=0,
+                             turn_started_at=0, activity="", commands=0, history_version=0, last_event=None)
                 apply(state, parse(f.readline(MAX_LINE)))
                 if info.st_size > TAIL:
                     f.seek(info.st_size - TAIL)
                     f.readline(MAX_LINE)  # skip potentially partial first record
+                    history_end = f.tell()
                 else:
                     f.seek(0)
             else:
                 f.seek(state["offset"])
-            public_before = (state["status"],state["message"])
+            public_before = (state["status"],state["message"], state.get("history_version",0))
             while True:
                 start = f.tell()
                 line = f.readline(MAX_LINE)
@@ -193,7 +326,11 @@ class Watcher:
                     break
                 apply(state, parse(line))
             state["offset"] = f.tell()
-        if not state.get("displayed_at") or public_before != (state["status"],state["message"]):
+            # A long-running turn may have started well before the last 512 KiB.
+            # Recover only on cold load, without rescanning old logs each update.
+            if history_end and state["status"] == "unknown":
+                state["status"], state["turn_started_at"] = previous_lifecycle(f, history_end)
+        if not state.get("displayed_at") or public_before != (state["status"],state["message"],state.get("history_version",0)):
             state["displayed_at"] = info.st_mtime
         state.update(stamp=info.st_mtime_ns, size=info.st_size, inode=info.st_ino, updated=info.st_mtime)
         self.files[path] = state
@@ -282,6 +419,7 @@ class Watcher:
                 # Windows app may momentarily rotate or lock a file; retain the last observation.
                 continue
         rows = []
+        sources = {}
         for path, state in list(self.files.items()):
             age = max(0, now - state["updated"])
             if age > self.recent:
@@ -292,9 +430,59 @@ class Watcher:
                 status = "stale"
             rows.append({"id":state["id"],"title":(self.titles.get(state["id"]) or state["fallback"]) if self.preview else "Codex session",
                          "status":status,"message":state["message"] if self.preview else "",
-                         "updated_at":int(state["displayed_at"])})
+                         "updated_at":int(state["displayed_at"]),
+                         "activity":state.get("activity","") if self.preview else "",
+                         "commands":state.get("commands",0),
+                         "turn_started_at":state.get("turn_started_at",0),
+                         "history_version":state.get("history_version",0)})
+            sources[state["id"]] = (path,state["offset"],state["inode"])
+        with self.changed:
+            self.history_sources = sources
         rows.sort(key=lambda r: (r["status"] not in ("working","unknown"), -r["updated_at"], r["id"]))
         self.publish(rows,"",now)
+
+    def history(self, session_id, before=None):
+        """Page backward through public events in the selected file only."""
+        if not self.preview:
+            return {"entries":[],"next_before":None}
+        with self.changed:
+            source = self.history_sources.get(session_id)
+        if not source:
+            return None
+        path, offset, inode = source
+        info = safe_entry(path)
+        if not info or not stat.S_ISREG(info.st_mode) or info.st_ino != inode:
+            return None
+        end = min(offset, info.st_size, before if before is not None else offset)
+        entries = []
+        next_before = None
+        prev = None
+        earliest = None
+        try:
+            with open_read(path) as f:
+                for pos, row in reverse_records(f, end, HISTORY_BYTES):
+                    earliest = pos
+                    item = public_event(row)
+                    if not item:
+                        continue
+                    key = (item["kind"],item["text"])
+                    if item["kind"] == "message" and key == prev:
+                        continue
+                    prev = key
+                    if len(entries) >= HISTORY_LIMIT:
+                        # This record is not returned; the next page begins before
+                        # the oldest returned record, so it will not be lost.
+                        next_before = entries[-1]["id"]
+                        break
+                    item["id"] = pos
+                    entries.append(item)
+                else:
+                    if end > HISTORY_BYTES:
+                        # Continue at the bounded byte window; boundary fragment is discarded.
+                        next_before = earliest if earliest is not None else max(0,end-HISTORY_BYTES)
+        except OSError:
+            return None
+        return {"entries":entries,"next_before":next_before}
 
     def run(self):
         while True:
@@ -328,10 +516,24 @@ def make_handler(watcher, token):
                 self.send_error(401)
                 return
             request = urlsplit(self.path)
+            params = parse_qs(request.query)
+            if request.path == "/v1/history":
+                try:
+                    before = int(params["before"][0]) if "before" in params else None
+                    if before is not None and before < 0:
+                        raise ValueError()
+                except ValueError:
+                    self.send_error(400)
+                    return
+                payload = watcher.history(params.get("id",[""])[0], before)
+                if payload is None:
+                    self.send_error(404)
+                    return
+                self.send_json(payload)
+                return
             if request.path != "/v1/sessions":
                 self.send_error(404)
                 return
-            params = parse_qs(request.query)
             since = params.get("since",[None])[0]
             try:
                 wait = max(0,min(MAX_WAIT,int(params.get("wait",["0"])[0])))
@@ -342,6 +544,8 @@ def make_handler(watcher, token):
                 if since == watcher.snapshot["revision"] and wait:
                     watcher.changed.wait_for(lambda: watcher.snapshot["revision"] != since,timeout=wait)
                 payload = watcher.response(since,params.get("delta",["0"])[0]=="1")
+            self.send_json(payload)
+        def send_json(self, payload):
             body = json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
