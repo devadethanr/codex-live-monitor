@@ -1,5 +1,4 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingTop="8dp" android:paddingBottom="8dp">
-    <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#F0F5F7" android:textStyle="bold" android:textSize="15sp" android:maxLines="1" android:ellipsize="end"/>
-    <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#77E2BC" android:textSize="12sp"/>
-    <TextView android:id="@+id/message" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#D5E2E8" android:textSize="13sp" android:maxLines="3" android:ellipsize="end"/>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingTop="9dp" android:paddingBottom="9dp">
+    <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#A6A6A6" android:textStyle="bold" android:textSize="11sp" android:maxLines="1" android:ellipsize="end"/>
+    <TextView android:id="@+id/message" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#EEEEEE" android:textSize="14sp" android:lineSpacingExtra="2dp"/>
 </LinearLayout>
