@@ -75,6 +75,14 @@ def main():
     serial=adb("get-serialno")
     if not serial.startswith("emulator-"): raise RuntimeError("Run only on a disposable emulator")
     adb("root",check=False);adb("wait-for-device")
+    normal="io.github.codexlivemonitor"
+    normal_apk=ROOT/"android/app/build/outputs/apk/debug/app-debug.apk"
+    adb("install","-r",str(normal_apk))
+    adb("shell","am","start","-W","-n",f"{normal}/io.github.codexlivemonitor.MainActivity")
+    time.sleep(1)
+    if not adb("shell","pidof",normal):
+        raise RuntimeError("Normal APK failed to launch")
+    adb("shell","am","force-stop",normal)
     apk=ROOT/"android/app/build/outputs/apk/benchmark/app-benchmark.apk"
     adb("install","-r",str(apk))
     adb("shell","pm","grant",PACKAGE,"android.permission.POST_NOTIFICATIONS")
@@ -105,7 +113,7 @@ def main():
             if PACKAGE not in notice: raise RuntimeError("No monitor notification")
             result={"android_sdk":adb("shell","getprop","ro.build.version.sdk"),
                     "emulator":serial,"sessions":10,"app_foreground_ui":False,
-                    "notification_observed":True,"results":[idle,busy],
+                    "normal_apk_install_and_launch":True,"notification_observed":True,"results":[idle,busy],
                     "notes":"AOSP emulator app process PSS; not OPPO hardware or launcher PSS. Promotion decision is OEM dependent."}
             (ROOT/"benchmarks/android-result.json").write_text(json.dumps(result,indent=2))
             print(json.dumps(result,indent=2))

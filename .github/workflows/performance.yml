@@ -35,7 +35,9 @@ jobs:
           gradle-version: '8.13'
       - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
       - run: python benchmarks/prepare_android_tls.py
-      - run: gradle -p android :app:assembleBenchmark --no-daemon
+      - run: gradle -p android :app:assembleDebug :app:assembleBenchmark --no-daemon
+      - run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android/app/build/outputs/apk/debug/app-debug.apk
       - name: Enable KVM on runner
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

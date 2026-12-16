@@ -30,7 +30,7 @@ python benchmarks/host_benchmark.py --long-poll --seconds 15
 python benchmarks/host_benchmark.py --long-poll --sessions 5000 --recent 200 --active 50 --seconds 15
 ```
 
-Fourteen tests pass in the Linux workspace, including native Windows-style home resolution and rollouts, index names, read/appending, rotation, partial records, delta history, long-poll wakeup, and read-only API access. Windows-specific shared handle code is exercised when tests run on a Windows runner, not by Linux synthetic fixtures.
+Fourteen tests pass in the Linux workspace and on the native Windows GitHub Actions runner, including native Windows-style home resolution and rollouts, index names, read/appending, rotation, partial records, delta history, long-poll wakeup, and read-only API access. Windows-specific shared handle code was exercised successfully on GitHub Actions Windows. The same 1,000-file workload on that runner measured 26.44 MiB peak working set, 0.493% idle and 0.688% active CPU (one core), median 0.485s update latency, 13/13 generated updates observed. These are synthetic runner measurements, not an actual desktop-app integration test.
 
 ### Windows desktop
 

@@ -15,6 +15,6 @@ run("req","-newkey","rsa:2048","-nodes","-keyout",str(OUT/"server.key"),
 ext=OUT/"server.ext"
 ext.write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
 run("x509","-req","-in",str(OUT/"server.csr"),"-CA",str(RAW/"benchmark_ca.pem"),
-    "-CAkey",str(OUT/"ca.key"),"-CAcreateserial","-out",str(OUT/"server.pem"),
+    "-CAkey",str(OUT/"ca.key"),"-CAserial",str(OUT/"ca.srl"),"-CAcreateserial","-out",str(OUT/"server.pem"),
     "-days","1","-extfile",str(ext))
 print("Generated ephemeral TLS certificate for the emulator-only APK.")
